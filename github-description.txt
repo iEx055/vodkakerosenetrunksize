@@ -1,0 +1,1 @@
+Experimental GTA VI trunk-capacity addon for Kerosene on VODKA. Vibe-coded by Codex with help from a human tester.
