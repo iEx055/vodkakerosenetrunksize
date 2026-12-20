@@ -8,7 +8,7 @@ Copy `TrunkCapacity.asi` next to `Kerosene.asi` with the game closed. On build *
 
 This version changes one live trunk definition at a time. Use a disposable story slot while testing. The addon writes no save files itself, but the game can save items stowed during a session. The 16-slot option requires a matching entry in the live item catalog. A stash-bag duplication issue was reported and its cause is unconfirmed.
 
-**Empty stash trunk (experimental)** previews the stash-slot item count, then requests permanent deletion of those items and their loot if selected again within eight seconds. Reopen Storage to check the result. Live removal of a stuck bag remains unverified.
+**Empty stash trunk (experimental)** previews the stash-slot item count. Select it again within eight seconds to remove those items and their loot, then reopen Storage. In a VODKA playtest the game accepted the removal and the trunk later passed the empty-trunk check. This does not establish that the cleanup fixes every duplication glitch.
 
 To build the addon, run `build-trunk.cmd` with the Visual Studio C++ Build Tools installed. [Kerosene addon documentation](https://kerosene.gg/docs/addons/)
 

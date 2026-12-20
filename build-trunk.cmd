@@ -7,4 +7,4 @@ if not defined VCToolsInstallDir (
 )
 if defined trunk_vs call "%trunk_vs%\VC\Auxiliary\Build\vcvars64.bat"
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /O2 /EHsc /MT /W4 /WX /utf-8 /LD TrunkCapacity.cpp /Fe:TrunkCapacity.asi /link /NOLOGO
+cl /nologo /std:c++17 /O2 /EHsc /MT /W4 /WX /utf-8 /LD TrunkCapacity.cpp /Fe:TrunkCapacity.asi /link /NOLOGO /DEBUG:NONE /INCREMENTAL:NO /NOCOFFGRPINFO

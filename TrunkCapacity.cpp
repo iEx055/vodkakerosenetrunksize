@@ -27,18 +27,15 @@ struct Api {
     Item (*addAction)(void*, Menu, const char*, const char*, Action, void*);
     void (*unusedBeforeNotify[13])();
     void (*notify)(void*, const char*);
-    void (*log)(void*, int32_t, const char*);
 };
 static_assert(sizeof(AddonInfo) == 212);
 static_assert(offsetof(Api, createMenu) == 72);
 static_assert(offsetof(Api, notify) == 200);
-static_assert(offsetof(Api, log) == 208);
 
 constexpr uint32_t kBuild = 1794606036;
 constexpr uint64_t kPlayerPed = 0x6471F11FF69D8A77;
 constexpr uint64_t kVehicleUsing = 0xE5D157829F6B52FE;
 constexpr uint64_t kGetInventoryChild = 0xD4C7C4BB3265B7A0;
-constexpr uint64_t kRemoveInventoryItem = 0x3785B81DE362C478;
 constexpr uint32_t kTrunkSlot = 0x23C538BE;
 constexpr uintptr_t kResolveVehicle = 0x00D35050;
 // This dispatcher checks both inventory paths. Calling its first callee
@@ -46,6 +43,14 @@ constexpr uintptr_t kResolveVehicle = 0x00D35050;
 constexpr uintptr_t kFindTrunk = 0x016A4570;
 constexpr uintptr_t kFindDefinition = 0x00B1ED80;
 constexpr uintptr_t kCatalogOwner = 0x09DF78E0;
+constexpr uintptr_t kInventoryManager = 0x0A922BD8;
+constexpr uintptr_t kFindInventory = 0x00B44D50;
+constexpr uintptr_t kInventoryMutex = 0x0AAD44E0;
+constexpr uintptr_t kLock = 0x00004B40;
+constexpr uintptr_t kUnlock = 0x04D9DAB0;
+constexpr uintptr_t kRemoveByGuid = 0x0114A4C0;
+constexpr uintptr_t kNoTransaction = 0x0AB3CD80;
+constexpr uint32_t kTrunkRemoveReason = 0xDFADCFB3;
 constexpr size_t kChildren = 0x10;
 constexpr size_t kTrunkGuid = 0x20;
 constexpr size_t kDefinitionRef = 0x38;
@@ -95,6 +100,7 @@ const Api* api;
 uintptr_t base;
 Change change{};
 ClearPreview clearPreview{};
+bool removalVerified;
 void (*nativeInit)(uint64_t);
 void (*nativePush)(uint64_t);
 uint64_t* (*nativeCall)();
@@ -171,6 +177,48 @@ bool sameEntries(const StashEntries& first, const StashEntries& second) {
         if (!same(first.items[i], second.items[i])) return false;
     }
     return true;
+}
+
+bool removalAvailable() {
+    // The vehicle storage path calls this request builder at game+0x037062DF
+    // with an engine GUID, quantity 1 and the trunk removal reason.
+    constexpr unsigned char removeCode[] = {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x58,0x48,0x89,0xCF};
+    constexpr unsigned char callSite[] = {0xE8,0xDC,0x41,0xA4,0xFD};
+    __try {
+        return std::memcmp(reinterpret_cast<void*>(base + kRemoveByGuid), removeCode, sizeof removeCode) == 0 &&
+               std::memcmp(reinterpret_cast<void*>(base + 0x037062DF), callSite, sizeof callSite) == 0 &&
+               *reinterpret_cast<const uint32_t*>(base + 0x037062D6) == kTrunkRemoveReason;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool requestEntryRemoval(int32_t inventoryId, EntityRef item) {
+    using MutexFn = void (*)(void*);
+    auto* mutex = reinterpret_cast<void*>(base + kInventoryMutex);
+    auto lock = reinterpret_cast<MutexFn>(base + kLock);
+    auto unlock = reinterpret_cast<MutexFn>(base + kUnlock);
+    __try {
+        lock(mutex);
+        __try {
+            auto* manager = *reinterpret_cast<void**>(base + kInventoryManager);
+            if (!manager) return false;
+            auto lookup = reinterpret_cast<void* (*)(void*, int32_t)>(base + kFindInventory);
+            auto* inventory = lookup(manager, inventoryId);
+            if (!inventory) return false;
+            const auto noTransaction = *reinterpret_cast<const uint32_t*>(base + kNoTransaction);
+            uint32_t transaction = noTransaction;
+            alignas(16) EntityRef guid = scriptGuid(item);
+            auto remove = reinterpret_cast<void (*)(void*, uint32_t*, const EntityRef*, uint64_t, uint32_t)>(
+                base + kRemoveByGuid);
+            remove(inventory, &transaction, &guid, 1, kTrunkRemoveReason);
+            return transaction != noTransaction;
+        } __finally {
+            unlock(mutex);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 template<typename T>
@@ -282,7 +330,6 @@ bool replaceRef(const Trunk& trunk, void* expected, void* replacement) {
 
 void report(const char* message) {
     api->notify(api->context, message);
-    api->log(api->context, 0, message);
 }
 
 void report(TrunkError error) {
@@ -319,14 +366,9 @@ void inspect(void*) {
     if (!live.row) return report(error);
     if (!readCatalog()) return report("Trunk catalog unavailable.");
     const unsigned bags = capacityOf(live.definition);
-    char message[160];
-    if (bags) {
-        std::snprintf(message, sizeof message, "Trunk slots: %u. Inventory: %d. Child entries: %u.",
-            bags, live.inventory, unsigned(live.children));
-    } else {
-        std::snprintf(message, sizeof message, "Unknown trunk definition. Inventory: %d. Child entries: %u.",
-            live.inventory, unsigned(live.children));
-    }
+    if (!bags) return report("Trunk capacity is unavailable for this vehicle.");
+    char message[64];
+    std::snprintf(message, sizeof message, "Trunk capacity: %u bags.", bags);
     report(message);
 }
 
@@ -350,7 +392,7 @@ void apply(void* user) {
         !replaceRef(live, original, size.ref)) return report("The trunk changed before the override could apply.");
     change = {vehicle, live, size.ref};
     char message[128];
-    std::snprintf(message, sizeof message, "Applied %u-slot runtime definition. Reopen Storage to test.", size.bags);
+    std::snprintf(message, sizeof message, "Trunk set to %u bags. Reopen Storage.", size.bags);
     report(message);
 }
 
@@ -362,7 +404,7 @@ void reset(void*) {
 void emptyStashTrunk(void*) {
     const ClearPreview previous = clearPreview;
     clearPreview = {};
-    if (!nativeExists(kGetInventoryChild) || !nativeExists(kRemoveInventoryItem))
+    if (!nativeExists(kGetInventoryChild) || !removalVerified)
         return report("Stash trunk removal is unavailable on this build.");
     const EntityRef vehicle = currentVehicle();
     TrunkError error;
@@ -382,28 +424,29 @@ void emptyStashTrunk(void*) {
         return report(message);
     }
 
-    for (unsigned i = 0; i < entries.count; ++i) {
-        alignas(16) EntityRef guid = entries.items[i];
-        nativeInit(kRemoveInventoryItem);
-        nativePush(static_cast<uint32_t>(live.inventory));
-        nativePush(reinterpret_cast<uintptr_t>(&guid));
-        nativeCall();
-    }
+    unsigned queued = 0;
+    for (unsigned i = 0; i < entries.count; ++i)
+        if (requestEntryRemoval(live.inventory, entries.items[i])) ++queued;
+    if (!queued) return report("The game accepted no stash removal requests.");
 
     const Trunk after = readTrunk(vehicle, error);
     StashEntries remaining;
     if (!after.row || after.inventory != live.inventory || !same(after.guid, live.guid) ||
-        !collectStashEntries(after, remaining)) return report("Removal requested. Reopen Storage to verify the result.");
+        !collectStashEntries(after, remaining)) {
+        std::snprintf(message, sizeof message, "Game accepted %u of %u removals. Reopen Storage to verify.",
+            queued, entries.count);
+        return report(message);
+    }
     if (!remaining.count) return report("Stash bag slots are empty.");
-    std::snprintf(message, sizeof message, "Removal requested. %u stash slot item(s) still listed. Reopen Storage to check.",
-        remaining.count);
+    std::snprintf(message, sizeof message, "Game accepted %u of %u removals. %u item(s) still listed. Reopen Storage to check.",
+        queued, entries.count, remaining.count);
     report(message);
 }
 
 bool createPage() {
     const Menu page = api->createMenu(api->context, "Trunk Capacity");
     if (!page || !api->addAction(api->context, page, "Inspect current trunk",
-        "Read the live trunk's catalog capacity and child count.", inspect, nullptr)) return false;
+        "Show the current vehicle's stash-bag capacity.", inspect, nullptr)) return false;
     for (auto& size : sizes) {
         if (size.bags == 2) continue;
         if (!api->addAction(api->context, page, size.label,
@@ -423,7 +466,7 @@ extern "C" __declspec(dllexport) int32_t kerosene_addon_info(AddonInfo* out) {
     out->flags = 0;
     strcpy_s(out->id, "local.trunk-capacity");
     strcpy_s(out->name, "Trunk Capacity");
-    strcpy_s(out->version, "0.1.3");
+    strcpy_s(out->version, "0.1.5");
     return 0;
 }
 
@@ -431,15 +474,15 @@ extern "C" __declspec(dllexport) int32_t kerosene_addon_init(const Api* incoming
     if (!incoming || incoming->size < sizeof(Api) || incoming->major != 1) return 5;
     api = incoming;
     if (api->gameBuild != kBuild || !bind()) {
-        api->log(api->context, 1, "Game build or trunk fingerprints did not match.");
         api = nullptr;
         return 1;
     }
+    removalVerified = removalAvailable();
     return createPage() ? 0 : 1;
 }
 
 extern "C" __declspec(dllexport) void kerosene_addon_shutdown() {
-    if (api && !restore(false)) api->log(api->context, 1, "Could not restore the original trunk definition.");
+    if (api && !restore(false)) report("Could not restore the original trunk capacity.");
     clearPreview = {};
     api = nullptr;
 }
